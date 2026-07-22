@@ -23,3 +23,7 @@ repos:
   hooks:
     - id: clang-format
       args: [--style=file,-i]
+      # Restrict clang-format to C/C++ sources. By default the hook also formats
+      # JSON, which conflicts with the pretty-format-json hook above (they keep
+      # reformatting the same file back and forth, so pre-commit never converges).
+      types_or: [c++, c]

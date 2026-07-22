@@ -75,6 +75,9 @@ struct MapArea {
   std::string type;
   bool active;
   Polygon outline;
+  // Per-area outline-ordering feature flags (default false, see mower_map/MapArea.msg).
+  bool start_outlines_at_edge = false;
+  bool first_loop_of_everything_first = false;
 };
 
 struct DockingStation {
@@ -114,6 +117,10 @@ void to_json(json& j, const MapArea& data) {
   if (!data.name.empty()) properties["name"] = data.name;
   properties["type"] = data.type;
   if (!data.active) properties["active"] = data.active;
+  // Only persist the outline-ordering flags when enabled, so an absent key means "default off".
+  if (data.start_outlines_at_edge) properties["start_outlines_at_edge"] = data.start_outlines_at_edge;
+  if (data.first_loop_of_everything_first)
+    properties["first_loop_of_everything_first"] = data.first_loop_of_everything_first;
   j["properties"] = properties;
   j["outline"] = data.outline;
 }
@@ -124,6 +131,8 @@ void from_json(const json& j, MapArea& data) {
   data.name = properties.value("name", "");
   data.type = properties.value("type", "draft");
   data.active = properties.value("active", true);
+  data.start_outlines_at_edge = properties.value("start_outlines_at_edge", false);
+  data.first_loop_of_everything_first = properties.value("first_loop_of_everything_first", false);
   j.at("outline").get_to(data.outline);
 }
 
@@ -246,6 +255,8 @@ MapArea mowerMapAreaToInternal(const geometry_msgs::Polygon& area, const std::st
 mower_map::MapArea internalMapAreaToMower(const MapArea& area) {
   mower_map::MapArea result;
   result.name = area.name;
+  result.start_outlines_at_edge = area.start_outlines_at_edge;
+  result.first_loop_of_everything_first = area.first_loop_of_everything_first;
   // Leave area empty if it is not active
   if (area.active) {
     result.area = internalPolygonToGeometry(area.outline);

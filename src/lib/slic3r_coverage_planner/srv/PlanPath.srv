@@ -9,6 +9,13 @@ uint8 outline_overlap_count
 bool skip_area_outline
 bool skip_obstacle_outlines
 bool skip_fill
+# When true, outlines start at the physical edge: the area outline starts on the outer
+# boundary (and spirals inward) and each obstacle outline starts on the loop nearest the
+# obstacle (and spirals away). When false, the original behavior is used.
+bool start_outlines_at_edge
+# When true, the first outline loop of the area and of every obstacle is emitted first (one
+# after another), before the remaining outline loops are emitted in the usual order.
+bool first_loop_of_everything_first
 geometry_msgs/Polygon outline
 geometry_msgs/Polygon[] holes
 ---
