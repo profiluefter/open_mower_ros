@@ -211,7 +211,7 @@ void traverse_from_right(std::vector<PerimeterGeneratorLoop> &contours, std::vec
     }
 }
 
-slic3r_coverage_planner::Path determinePathForOutline(std_msgs::Header &header, Slic3r::Polygon &outline_poly, Slic3r::Polygons &group, bool isObstacle, Point *areaLastPoint) {
+slic3r_coverage_planner::Path determinePathForOutline(std_msgs::Header &header, Slic3r::Polygon &outline_poly, Slic3r::Polygons &group, bool reversePath, Point *areaLastPoint) {
     slic3r_coverage_planner::Path path;
     path.is_outline = true;
     path.path.header = header;
@@ -280,8 +280,10 @@ slic3r_coverage_planner::Path determinePathForOutline(std_msgs::Header &header, 
 
             // calculate pose for "lastPoint" pointing to current point
 
-            // Direction for obstacle needs to be inversed compared to area outline, because we will reverse the point order later.
-            auto dir = isObstacle ? lastPoint - pt : pt - lastPoint;
+            // When the path will be reversed later (obstacle outlines and area outlines that
+            // start at the outer loop), the heading needs to be inverted so that the poses still
+            // point in the actual driving direction after the reversal.
+            auto dir = reversePath ? lastPoint - pt : pt - lastPoint;
 
             double orientation = atan2(dir.y, dir.x);
             tf2::Quaternion q(0.0, 0.0, orientation);
@@ -526,11 +528,89 @@ bool planPath(slic3r_coverage_planner::PlanPathRequest &req, slic3r_coverage_pla
      * Then we can calculate the orientation at each point by looking at the connection line between two points.
      */
 
+    // Outline ordering is controlled by two per-area flags (see PlanPath.srv):
+    //  - start_outlines_at_edge: start each set of outlines at the physical edge (the area outline
+    //    on the outer boundary, each obstacle outline on the loop nearest the obstacle). When false
+    //    the original behavior is used (area starts innermost, obstacle approaches from outside).
+    //  - first_loop_of_everything_first: emit the first outline loop of the area and of every
+    //    obstacle first (one after another), then the remaining loops in the usual order.
+    //
+    // Loop ordering inside a group (as produced above):
+    //  - area group:     front() = innermost loop, back() = outermost loop (the boundary edge)
+    //  - obstacle group: front() = loop nearest the obstacle, back() = outermost loop
+    //
+    // determinePathForOutline stitches the group's loops into one spiral in index order
+    // (front -> back). We reverse the resulting poses when the mower should drive back -> front.
+    const bool start_at_edge = req.start_outlines_at_edge;
+    const bool first_loop_first = req.first_loop_of_everything_first;
+    // Area: driving from the outer boundary inwards means back -> front, i.e. reverse.
+    const bool reverse_area = start_at_edge;
+    // Obstacle: the original behavior approaches the obstacle (outer -> inner = reverse). Starting
+    // at the edge means hugging the obstacle first (front -> back = no reverse).
+    const bool reverse_obstacle = !start_at_edge;
+
+    // Build a Path from a group of loops, reversing the poses so they point in the actual driving
+    // direction when the mower drives back -> front.
+    auto buildOutlinePath = [&](Slic3r::Polygons &group, bool reversePath) -> slic3r_coverage_planner::Path {
+        auto path = determinePathForOutline(header, outline_poly, group, reversePath, nullptr);
+        if (reversePath && !path.path.poses.empty()) {
+            std::reverse(path.path.poses.begin(), path.path.poses.end());
+        }
+        return path;
+    };
+
+    // Split a group into the loop that is driven first and the remaining loops, honouring the
+    // driving direction. When reversed the mower drives back -> front, so the first loop is
+    // group.back(); otherwise it is group.front().
+    auto splitFirstLoop = [](const Slic3r::Polygons &group, bool reversePath,
+                             Slic3r::Polygons &firstLoop, Slic3r::Polygons &remaining) {
+        if (group.empty()) return;
+        if (reversePath) {
+            firstLoop.push_back(group.back());
+            for (size_t i = 0; i + 1 < group.size(); ++i) remaining.push_back(group[i]);
+        } else {
+            firstLoop.push_back(group.front());
+            for (size_t i = 1; i < group.size(); ++i) remaining.push_back(group[i]);
+        }
+    };
+
+    // Remember where the mower finishes an emitted path, so the obstacle outlines can be ordered by
+    // distance to the mower's current position.
     Point areaLastPoint;
-    for (auto &group: area_outlines) {
-        auto path = determinePathForOutline(header, outline_poly, group, false, &areaLastPoint);
+    bool haveAreaLastPoint = false;
+    auto rememberFinish = [&](const slic3r_coverage_planner::Path &path) {
         if (!path.path.poses.empty()) {
-            res.paths.push_back(path);
+            const auto &finalPos = path.path.poses.back().pose.position;
+            areaLastPoint = Point(scale_(finalPos.x), scale_(finalPos.y));
+            haveAreaLastPoint = true;
+        }
+    };
+
+    // --- Area outlines ---
+    // The remaining (non-first) loops are held back so they can be emitted after the obstacle
+    // first-loops when first_loop_of_everything_first is set.
+    std::vector<slic3r_coverage_planner::Path> area_remaining_paths;
+    for (auto &group: area_outlines) {
+        if (first_loop_first) {
+            Slic3r::Polygons firstLoop, remaining;
+            splitFirstLoop(group, reverse_area, firstLoop, remaining);
+            auto fp = buildOutlinePath(firstLoop, reverse_area);
+            if (!fp.path.poses.empty()) {
+                rememberFinish(fp);
+                res.paths.push_back(fp);
+            }
+            if (!remaining.empty()) {
+                auto rp = buildOutlinePath(remaining, reverse_area);
+                if (!rp.path.poses.empty()) {
+                    area_remaining_paths.push_back(std::move(rp));
+                }
+            }
+        } else {
+            auto path = buildOutlinePath(group, reverse_area);
+            if (!path.path.poses.empty()) {
+                rememberFinish(path);
+                res.paths.push_back(path);
+            }
         }
     }
 
@@ -540,7 +620,7 @@ bool planPath(slic3r_coverage_planner::PlanPathRequest &req, slic3r_coverage_pla
     if (obstacle_outlines.size() > 0) {
         // If no prev point set to the first point in first obstacle
         // Note: back() polygon is the first (outer) loop
-        auto prev_point = area_outlines.size() > 0 ? &areaLastPoint :
+        auto prev_point = haveAreaLastPoint ? &areaLastPoint :
             &obstacle_outlines.front().back().points.front();
 
         while (obstacle_outlines.size()) {
@@ -567,16 +647,39 @@ bool planPath(slic3r_coverage_planner::PlanPathRequest &req, slic3r_coverage_pla
         }
     }
 
-    // At this point, the obstacles outlines are still "the wrong way" (i.e. inner first, then outer ...),
-    // this is intentional, because then it's easier to find good traversal points.
-    // In order to make the mower approach the obstacle, we will reverse the path later.
+    // --- Obstacle outlines ---
+    // In first_loop_of_everything_first mode we emit each obstacle's first loop here (right after
+    // the area first loop) and hold the remaining loops back until the end.
+    std::vector<slic3r_coverage_planner::Path> obstacle_remaining_paths;
     for (auto &group: ordered_obstacle_outlines) {
-        // Reverse here to make the mower approach the obstacle instead of starting close to the obstacle
-        auto path = determinePathForOutline(header, outline_poly, group, true, nullptr);
-        if (!path.path.poses.empty()) {
-            std::reverse(path.path.poses.begin(), path.path.poses.end());
-            res.paths.push_back(path);
+        if (first_loop_first) {
+            Slic3r::Polygons firstLoop, remaining;
+            splitFirstLoop(group, reverse_obstacle, firstLoop, remaining);
+            auto fp = buildOutlinePath(firstLoop, reverse_obstacle);
+            if (!fp.path.poses.empty()) {
+                res.paths.push_back(fp);
+            }
+            if (!remaining.empty()) {
+                auto rp = buildOutlinePath(remaining, reverse_obstacle);
+                if (!rp.path.poses.empty()) {
+                    obstacle_remaining_paths.push_back(std::move(rp));
+                }
+            }
+        } else {
+            auto path = buildOutlinePath(group, reverse_obstacle);
+            if (!path.path.poses.empty()) {
+                res.paths.push_back(path);
+            }
         }
+    }
+
+    // Emit the remaining loops last (only populated when first_loop_of_everything_first is set):
+    // first the area's remaining loops, then each obstacle's remaining loops.
+    for (auto &path: area_remaining_paths) {
+        res.paths.push_back(path);
+    }
+    for (auto &path: obstacle_remaining_paths) {
+        res.paths.push_back(path);
     }
 
     if (!req.skip_fill) {

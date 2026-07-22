@@ -200,6 +200,9 @@ bool MowingBehavior::create_mowing_plan(int area_index) {
   pathSrv.request.fill_type = slic3r_coverage_planner::PlanPathRequest::FILL_LINEAR;
   pathSrv.request.outer_offset = config.outline_offset;
   pathSrv.request.distance = config.tool_width;
+  // Per-area outline-ordering flags (default false when unset in the map).
+  pathSrv.request.start_outlines_at_edge = mapSrv.response.area.start_outlines_at_edge;
+  pathSrv.request.first_loop_of_everything_first = mapSrv.response.area.first_loop_of_everything_first;
   if (!pathClient.call(pathSrv)) {
     ROS_ERROR_STREAM("MowingBehavior: Error during coverage planning");
     return false;
