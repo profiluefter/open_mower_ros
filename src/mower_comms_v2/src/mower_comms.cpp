@@ -25,23 +25,29 @@
 #include <sensor_msgs/Imu.h>
 #include <spdlog/sinks/callback_sink.h>
 #include <spdlog/spdlog.h>
+#include <std_msgs/String.h>
 
 #include "../../../services/service_ids.h"
+#include "BmsServiceInterface.h"
 #include "DiffDriveServiceInterface.h"
 #include "EmergencyServiceInterface.h"
 #include "GpsServiceInterface.h"
+#include "HighLevelServiceInterface.h"
 #include "ImuServiceInterface.h"
+#include "InputServiceInterface.h"
 #include "MowerServiceInterface.h"
 #include "PowerServiceInterface.h"
 
 ros::Publisher status_pub;
 ros::Publisher nmea_pub;
 ros::Publisher power_pub;
+ros::Publisher bms_pub;
 ros::Publisher gps_position_pub;
 ros::Publisher status_left_esc_pub;
 ros::Publisher status_right_esc_pub;
 ros::Publisher emergency_pub;
 ros::Publisher actual_twist_pub;
+ros::Publisher action_pub;
 
 ros::Publisher sensor_imu_pub;
 
@@ -52,26 +58,23 @@ std::unique_ptr<DiffDriveServiceInterface> diff_drive_service = nullptr;
 std::unique_ptr<MowerServiceInterface> mower_service = nullptr;
 std::unique_ptr<ImuServiceInterface> imu_service = nullptr;
 std::unique_ptr<PowerServiceInterface> power_service = nullptr;
+std::unique_ptr<BmsServiceInterface> bms_service = nullptr;
 std::unique_ptr<GpsServiceInterface> gps_service = nullptr;
+std::unique_ptr<InputServiceInterface> input_service = nullptr;
+std::unique_ptr<HighLevelServiceInterface> high_level_service = nullptr;
 
 xbot::serviceif::Context ctx{};
 
 bool setEmergencyStop(mower_msgs::EmergencyStopSrvRequest& req, mower_msgs::EmergencyStopSrvResponse& res) {
-  // This should never be the case, also this is no race condition, because callback will only be called
-  // after initialization whereas the service is created during intialization
-  if (!emergency_service) return false;
-
-  emergency_service->SetEmergency(req.emergency);
+  emergency_service->SetHighLevelEmergency(req.emergency);
   return true;
 }
 
 void velReceived(const geometry_msgs::Twist::ConstPtr& msg) {
-  if (!diff_drive_service) return;
   diff_drive_service->SendTwist(msg);
 }
 
 void rtcmReceived(const rtcm_msgs::Message& msg) {
-  if (!gps_service) return;
   static std::vector<uint8_t> rtcm_buffer{};
   static ros::Time last_time_sent{0};
   ros::Time now = ros::Time::now();
@@ -86,6 +89,10 @@ void rtcmReceived(const rtcm_msgs::Message& msg) {
 
 void sendEmergencyHeartbeatTimerTask(const ros::TimerEvent&) {
   emergency_service->Heartbeat();
+}
+
+void actionReceived(const std_msgs::String::ConstPtr& action) {
+  input_service->OnAction(action->data);
 }
 
 void sendMowerEnabledTimerTask(const ros::TimerEvent& e) {
@@ -124,18 +131,12 @@ int main(int argc, char** argv) {
   ros::NodeHandle paramNh("/ll");
 
   highLevelClient = n.serviceClient<mower_msgs::HighLevelControlSrv>("mower_service/high_level_control");
-
-  ros::ServiceServer mow_service = n.advertiseService("ll/_service/mow_enabled", setMowEnabled);
-  ros::ServiceServer ros_emergency_service = n.advertiseService("ll/_service/emergency", setEmergencyStop);
-  ros::Subscriber cmd_vel_sub = n.subscribe("ll/cmd_vel", 0, velReceived, ros::TransportHints().tcpNoDelay(true));
-  ros::Subscriber rtcm_sub = n.subscribe("ll/position/gps/rtcm", 0, rtcmReceived);
-  // ros::Subscriber high_level_status_sub = n.subscribe("/mower_logic/current_state", 0, highLevelStatusReceived);
-  ros::Timer publish_timer = n.createTimer(ros::Duration(0.5), sendEmergencyHeartbeatTimerTask);
-  ros::Timer publish_timer_2 = n.createTimer(ros::Duration(5.0), sendMowerEnabledTimerTask);
+  action_pub = n.advertise<std_msgs::String>("xbot/action", 1);
 
   std::string bind_ip = "0.0.0.0";
   paramNh.getParam("bind_ip", bind_ip);
   ROS_INFO_STREAM("Bind IP (Robot Internal): " << bind_ip);
+  xbot::serviceif::SetShutdownCallback([] { ros::requestShutdown(); });
   ctx = xbot::serviceif::Start(true, bind_ip);
 
   // Emergency service
@@ -197,11 +198,12 @@ int main(int argc, char** argv) {
 
   // Power service
   power_pub = n.advertise<mower_msgs::Power>("ll/power", 1);
+
+  // Mainly for monitoring and informational purposes
   float battery_full_voltage;
   float battery_empty_voltage;
   float battery_critical_voltage;
   float battery_critical_high_voltage;
-  float charge_current = -1;
   if (!paramNh.getParam("services/power/battery_full_voltage", battery_full_voltage)) {
     ROS_ERROR("Need to set param: services/power/battery_full_voltage");
     return 1;
@@ -218,11 +220,35 @@ int main(int argc, char** argv) {
     ROS_ERROR("Need to set param: services/power/battery_critical_high_voltage");
     return 1;
   }
+
+  // Optional charger configuration
+  float charge_voltage = -1.0f;
+  float charge_current = -1.0f;
+  float charge_termination_current = -1.0f;
+  float charge_precharge_current = -1.0f;
+  int charge_recharge_voltage = -1;
+  paramNh.getParam("services/power/charge_voltage", charge_voltage);
   paramNh.getParam("services/power/charge_current", charge_current);
+  paramNh.getParam("services/power/charge_termination_current", charge_termination_current);
+  paramNh.getParam("services/power/charge_pre_charge_current", charge_precharge_current);
+  paramNh.getParam("services/power/charge_re_charge_voltage", charge_recharge_voltage);
+
+  // Optional settings also required for charger DPM (dynamic power management)
+  float system_current = -1.0f;  // Max. current allowed to be drawn from wall AC/DC
+  paramNh.getParam("services/power/system_current", system_current);
+  bool override_hw_charge_current_limit = false;
+  paramNh.getParam("services/power/dangerously_override_hardware_charge_current_limit",
+                   override_hw_charge_current_limit);
   power_service = std::make_unique<PowerServiceInterface>(
       xbot::service_ids::POWER, ctx, power_pub, battery_full_voltage, battery_empty_voltage, battery_critical_voltage,
-      battery_critical_high_voltage, charge_current);
+      battery_critical_high_voltage, charge_voltage, charge_current, charge_termination_current,
+      charge_precharge_current, charge_recharge_voltage, system_current, override_hw_charge_current_limit);
   power_service->Start();
+
+  // BMS service
+  bms_pub = n.advertise<mower_msgs::Bms>("ll/bms", 1);
+  bms_service = std::make_unique<BmsServiceInterface>(xbot::service_ids::BMS, ctx, bms_pub);
+  bms_service->Start();
 
   // GPS service
   double datum_lat, datum_long, datum_height;
@@ -244,7 +270,35 @@ int main(int argc, char** argv) {
                                                       gps_port_index, absolute_coords);
   gps_service->Start();
 
+  // Input service
+  {
+    std::string config_file = paramNh.param<std::string>("services/input/config_file", "");
+    int lift_multiple_delay = paramNh.param("services/input/lift_multiple_delay", -1);
+    int collision_multiple_delay = paramNh.param("services/input/collision_multiple_delay", -1);
+    input_service = std::make_unique<InputServiceInterface>(xbot::service_ids::INPUT, ctx, config_file,
+                                                            lift_multiple_delay, collision_multiple_delay, action_pub);
+    input_service->Start();
+  }
+
+  // HighLevel service
+  high_level_service = std::make_unique<HighLevelServiceInterface>(xbot::service_ids::HIGH_LEVEL, ctx);
+  high_level_service->Start();
+
+  // All subscriptions, timers and service servers are registered after all service interfaces are
+  // fully constructed, so callbacks can never fire on null pointers.
+  ros::ServiceServer mow_service = n.advertiseService("ll/_service/mow_enabled", setMowEnabled);
+  ros::ServiceServer ros_emergency_service = n.advertiseService("ll/_service/emergency", setEmergencyStop);
+  ros::Subscriber cmd_vel_sub = n.subscribe("ll/cmd_vel", 0, velReceived, ros::TransportHints().tcpNoDelay(true));
+  ros::Subscriber rtcm_sub = n.subscribe("ll/position/gps/rtcm", 0, rtcmReceived);
+  // ros::Subscriber high_level_status_sub = n.subscribe("/mower_logic/current_state", 0, highLevelStatusReceived);
+  ros::Timer publish_timer = n.createTimer(ros::Duration(0.5), sendEmergencyHeartbeatTimerTask);
+  ros::Timer publish_timer_2 = n.createTimer(ros::Duration(5.0), sendMowerEnabledTimerTask);
+  ros::Subscriber action_sub = n.subscribe("xbot/action", 0, actionReceived, ros::TransportHints().tcpNoDelay(true));
+
+  ROS_INFO("All mower_comms_v2 services started");
+
   ros::spin();
+  xbot::serviceif::Stop();
 
   return 0;
 }

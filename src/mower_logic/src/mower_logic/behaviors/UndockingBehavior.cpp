@@ -134,6 +134,7 @@ Behavior* UndockingBehavior::execute() {
 
   if (!success) {
     ROS_ERROR_STREAM("Error during undock");
+    publishMowerEvent("UNDOCKING_FAILED", json{{"reason", "path_failed"}});
     return &IdleBehavior::INSTANCE;
   }
 
@@ -141,11 +142,19 @@ Behavior* UndockingBehavior::execute() {
   bool hasGps = waitForGPS();
 
   if (!hasGps) {
-    ROS_ERROR_STREAM("Could not get GPS.");
+    if (aborted) {
+      ROS_INFO_STREAM("Undocking aborted while waiting for GPS.");
+    } else if (!ros::ok()) {
+      ROS_INFO_STREAM("ROS shutdown while waiting for GPS.");
+    } else {
+      ROS_ERROR_STREAM("Could not get GPS.");
+      publishMowerEvent("UNDOCKING_FAILED", json{{"reason", "no_gps"}});
+    }
     return &IdleBehavior::INSTANCE;
   }
 
   // TODO return mow area
+  publishMowerEvent("UNDOCKED");
   return nextBehavior;
 }
 
@@ -161,7 +170,7 @@ void UndockingBehavior::enter() {
   docking_pose_stamped.header.stamp = ros::Time::now();
 
   // set the robot's position to the dock if we're actually docked
-  if (getPower().v_charge > 5.0) {
+  if (getPower().charge_voltage_adc > 5.0 || getPower().charge_voltage > 5.0) {
     ROS_INFO_STREAM("Currently inside the docking station, we set the robot's pose to the docks pose.");
     setRobotPose(docking_pose_stamped.pose);
   }

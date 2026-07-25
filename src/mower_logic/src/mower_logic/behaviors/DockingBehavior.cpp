@@ -17,6 +17,7 @@
 #include <mower_msgs/Power.h>
 
 #include "PerimeterDocking.h"
+#include "mower_logic/utils.h"
 
 extern ros::ServiceClient dockingPointClient;
 extern actionlib::SimpleActionClient<mbf_msgs::MoveBaseAction>* mbfClient;
@@ -149,26 +150,31 @@ bool DockingBehavior::dock_straight() {
       waitingForResult = false;
     }
 
+    // Use first valid sensor
+    const float last_charge_v = utils::GetFirstValid({last_power.charge_voltage_adc, last_power.charge_voltage});
+
     switch (mbfState.state_) {
       case actionlib::SimpleClientGoalState::ACTIVE:
       case actionlib::SimpleClientGoalState::PENDING:
         // currently moving. Cancel as soon as we're in the station
-        if (last_power.v_charge > 5.0) {
-          ROS_INFO_STREAM("Got a voltage of " << last_power.v_charge << " V. Cancelling docking.");
+        if (last_charge_v > 5.0) {
+          ROS_INFO_STREAM("Got a voltage of " << last_charge_v << " V. Cancelling docking.");
           ros::Duration(config.docking_extra_time).sleep();
           mbfClientExePath->cancelGoal();
           stopMoving();
           dockingSuccess = true;
+          publishMowerEvent("DOCKED");
           waitingForResult = false;
         }
         break;
       case actionlib::SimpleClientGoalState::SUCCEEDED:
         // we stopped moving because the path has ended. check, if we have docked successfully
-        ROS_INFO_STREAM("Docking stopped, because we reached end pose. Voltage was " << last_power.v_charge << " V.");
-        if (last_power.v_charge > 5.0) {
+        ROS_INFO_STREAM("Docking stopped, because we reached end pose. Voltage was " << last_charge_v << " V.");
+        if (last_charge_v > 5.0) {
           mbfClientExePath->cancelGoal();
           dockingSuccess = true;
           stopMoving();
+          publishMowerEvent("DOCKED");
         }
         waitingForResult = false;
         break;
@@ -192,9 +198,10 @@ std::string DockingBehavior::state_name() {
 
 Behavior* DockingBehavior::execute() {
   // Check if already docked (e.g. carried to base during emergency) and skip
-  if (getPower().v_charge > 5.0) {
+  if (getPower().charge_voltage > 5.0 || getPower().charge_voltage_adc > 5.0) {
     ROS_INFO_STREAM("Already inside docking station, going directly to idle.");
     stopMoving();
+    publishMowerEvent("DOCKED");
     return &IdleBehavior::DOCKED_INSTANCE;
   }
 
@@ -223,10 +230,12 @@ Behavior* DockingBehavior::execute() {
     retryCount++;
     if (retryCount <= config.docking_retry_count) {
       ROS_ERROR("Retrying docking approach");
+      publishMowerEvent("DOCKING_RETRY", json{{"reason", "approach_failed"}, {"attempts", retryCount}});
       return &DockingBehavior::INSTANCE;
     }
 
     ROS_ERROR("Giving up on docking");
+    publishMowerEvent("DOCKING_FAILED", json{{"reason", "approach_failed"}, {"attempts", retryCount}});
     return &IdleBehavior::INSTANCE;
   }
 
@@ -253,10 +262,12 @@ Behavior* DockingBehavior::execute() {
     retryCount++;
     if (retryCount <= config.docking_retry_count && !aborted) {
       ROS_ERROR_STREAM("Retrying docking. Try " << retryCount << " / " << config.docking_retry_count);
+      publishMowerEvent("DOCKING_RETRY", json{{"reason", "dock_failed"}, {"attempts", retryCount}});
       return &UndockingBehavior::RETRY_INSTANCE;
     }
 
     ROS_ERROR("Giving up on docking");
+    publishMowerEvent("DOCKING_FAILED", json{{"reason", "dock_failed"}, {"attempts", retryCount}});
     // Reset retryCount
     reset();
     return &IdleBehavior::INSTANCE;

@@ -17,9 +17,12 @@
 #include <cryptopp/cryptlib.h>
 #include <cryptopp/hex.h>
 #include <cryptopp/sha.h>
+#include <mbf_msgs/RecoveryAction.h>
 #include <nav_msgs/Path.h>
 #include <rosbag/bag.h>
 #include <rosbag/view.h>
+
+#include <cmath>
 
 #include "mower_logic/CheckPoint.h"
 #include "mower_map/ClearNavPointSrv.h"
@@ -34,10 +37,14 @@ extern ros::ServiceClient clearNavPointClient;
 
 extern actionlib::SimpleActionClient<mbf_msgs::MoveBaseAction>* mbfClient;
 extern actionlib::SimpleActionClient<mbf_msgs::ExePathAction>* mbfClientExePath;
+extern actionlib::SimpleActionClient<mbf_msgs::RecoveryAction>* mbfClientRecovery;
 extern mower_logic::MowerLogicConfig getConfig();
 extern void setConfig(mower_logic::MowerLogicConfig);
 
 extern void registerActions(std::string prefix, const std::vector<xbot_msgs::ActionInfo>& actions);
+
+extern std::string current_job_id;
+extern bool current_job_finished;
 
 MowingBehavior MowingBehavior::INSTANCE;
 
@@ -108,6 +115,8 @@ void MowingBehavior::exit() {
 }
 
 void MowingBehavior::reset() {
+  publishMowerEvent("JOB_COMPLETE");
+  current_job_finished = true;
   currentMowingPaths.clear();
   currentMowingArea = 0;
   currentMowingPath = 0;
@@ -155,24 +164,32 @@ bool MowingBehavior::create_mowing_plan(int area_index) {
     return false;
   }
 
-  if (mapSrv.response.area.area.points.empty()) {
+  currentMowingAreaId = mapSrv.response.area.id;
+  currentMowingAreaName = mapSrv.response.area.name;
+
+  if (!mapSrv.response.area.active) {
     ROS_INFO_STREAM("MowingBehavior: Skipping inactive mowing area");
     return true;
   }
 
-  // Area orientation is the same as the first point
+  // Area orientation is the same as the first point, unless explicitly specified in the area attributes
   double angle = 0;
-  auto points = mapSrv.response.area.area.points;
-  if (points.size() >= 2) {
-    tf2::Vector3 first(points[0].x, points[0].y, 0);
-    for (auto point : points) {
-      tf2::Vector3 second(point.x, point.y, 0);
-      auto diff = second - first;
-      if (diff.length() > 2.0) {
-        // we have found a point that has a distance of > 1 m, calculate the angle
-        angle = atan2(diff.y(), diff.x());
-        ROS_INFO_STREAM("MowingBehavior: Detected mow angle: " << angle);
-        break;
+  if (!std::isnan(mapSrv.response.area.angle)) {
+    angle = mapSrv.response.area.angle;
+    ROS_INFO_STREAM("MowingBehavior: Using explicitly specified mow angle: " << angle);
+  } else {
+    auto points = mapSrv.response.area.area.points;
+    if (points.size() >= 2) {
+      tf2::Vector3 first(points[0].x, points[0].y, 0);
+      for (auto point : points) {
+        tf2::Vector3 second(point.x, point.y, 0);
+        auto diff = second - first;
+        if (diff.length() > 2.0) {
+          // we have found a point that has a distance of > 2 m, calculate the angle
+          angle = atan2(diff.y(), diff.x());
+          ROS_INFO_STREAM("MowingBehavior: Detected mow angle: " << angle);
+          break;
+        }
       }
     }
   }
@@ -191,14 +208,20 @@ bool MowingBehavior::create_mowing_plan(int area_index) {
   }
 
   // calculate coverage
+  const auto& area = mapSrv.response.area;
+  auto overrideOrGlobal = [](auto override, auto global, auto sentinel) {
+    return (override != sentinel) ? override : global;
+  };
+
   slic3r_coverage_planner::PlanPath pathSrv;
   pathSrv.request.angle = angle;
-  pathSrv.request.outline_count = config.outline_count;
-  pathSrv.request.outline_overlap_count = config.outline_overlap_count;
-  pathSrv.request.outline = mapSrv.response.area.area;
-  pathSrv.request.holes = mapSrv.response.area.obstacles;
+  pathSrv.request.outline_count = overrideOrGlobal(area.outline_count, config.outline_count, -1);
+  pathSrv.request.outline_overlap_count =
+      overrideOrGlobal(area.outline_overlap_count, config.outline_overlap_count, -1);
+  pathSrv.request.outline = area.area;
+  pathSrv.request.holes = area.obstacles;
   pathSrv.request.fill_type = slic3r_coverage_planner::PlanPathRequest::FILL_LINEAR;
-  pathSrv.request.outer_offset = config.outline_offset;
+  pathSrv.request.outer_offset = std::isnan(area.outline_offset) ? config.outline_offset : area.outline_offset;
   pathSrv.request.distance = config.tool_width;
   if (!pathClient.call(pathSrv)) {
     ROS_ERROR_STREAM("MowingBehavior: Error during coverage planning");
@@ -263,6 +286,30 @@ void printNavState(int state) {
     default: ROS_INFO(">>> State: Unknown Hu ? <<<"); break;
   }
 }
+
+namespace {
+// Returns the names of the recovery behaviors configured on move_base_flex
+// (its "recovery_behaviors" param), in order, or an empty list if none are
+// configured. This avoids hardcoding behavior names and makes recovery a no-op
+// when MBF has no recovery configured.
+std::vector<std::string> getConfiguredRecoveryBehaviors() {
+  std::vector<std::string> names;
+  XmlRpc::XmlRpcValue behaviors;
+  if (!ros::param::get("/move_base_flex/recovery_behaviors", behaviors)) {
+    return names;
+  }
+  if (behaviors.getType() != XmlRpc::XmlRpcValue::TypeArray) {
+    return names;
+  }
+  for (int i = 0; i < behaviors.size(); i++) {
+    XmlRpc::XmlRpcValue& b = behaviors[i];
+    if (b.getType() == XmlRpc::XmlRpcValue::TypeStruct && b.hasMember("name")) {
+      names.push_back(static_cast<std::string>(b["name"]));
+    }
+  }
+  return names;
+}
+}  // namespace
 
 bool MowingBehavior::execute_mowing_plan() {
   int first_point_attempt_counter = 0;
@@ -359,6 +406,7 @@ bool MowingBehavior::execute_mowing_plan() {
           // check if we should pause or abort mowing
           if (skip_area) {
             ROS_INFO_STREAM("MowingBehavior: (FIRST POINT) SKIP AREA was requested.");
+            publishMowerEvent("AREA_SKIPPED");
             // remove all paths in current area and return true
             mowerEnabled = false;
             mbfClientExePath->cancelAllGoals();
@@ -475,6 +523,7 @@ bool MowingBehavior::execute_mowing_plan() {
           // check if we should pause or abort mowing
           if (skip_area) {
             ROS_INFO_STREAM("MowingBehavior: (MOW) SKIP AREA was requested.");
+            publishMowerEvent("AREA_SKIPPED");
             // remove all paths in current area and return true
             mowerEnabled = false;
             currentMowingPaths.clear();
@@ -536,15 +585,47 @@ bool MowingBehavior::execute_mowing_plan() {
           currentMowingPathIndex = 0;
           // continue with next segment
         } else {
-          // we didnt drive all points in the mow path, so we go into pause mode
-          // TODO: we should figure out the likely reason for our failure to complete the path
-          // if GPS -> PAUSE
-          // if something else -> Recovery Behaviour ?
+          // we didnt drive all points in the mow path, so we wait for GPS or execute the recovery behaviors.
 
           // currentMowingPathIndex might be 0 if we never consumed one of the points, we advance at least 1 point
           if (currentMowingPathIndex == 0) currentMowingPathIndex++;
           if (!requested_pause_flag) {
+            // Path following failed (not a user-requested pause/abort). ExePath, unlike the
+            // MoveBase action, never invokes MBF recovery on its own, so trigger it explicitly
+            // here. Mirror MBF's move_base behavior: run each configured recovery behavior in
+            // order until one succeeds (or we are aborted / they all fail). No-op if MBF has
+            // no recovery configured.
+            if (hasGoodGPS() && !aborted) {
+              mowerEnabled = false;
+              std::vector<std::string> recoveryBehaviors = getConfiguredRecoveryBehaviors();
+              if (recoveryBehaviors.empty()) {
+                ROS_INFO_STREAM(
+                    "MowingBehavior: (MOW) No recovery behavior configured - "
+                    "skipping recovery.");
+              } else if (!mbfClientRecovery->waitForServer(ros::Duration(1.0))) {
+                ROS_WARN_STREAM(
+                    "MowingBehavior: (MOW) Recovery action server unavailable - "
+                    "skipping recovery.");
+              } else {
+                for (const auto& behavior : recoveryBehaviors) {
+                  if (aborted) break;
+                  mbf_msgs::RecoveryGoal recoveryGoal;
+                  recoveryGoal.behavior = behavior;
+                  ROS_INFO_STREAM(
+                      "MowingBehavior: (MOW) Path following failed - running recovery "
+                      "behavior '"
+                      << behavior << "'.");
+                  auto recoveryState = sendGoalAndWaitUnlessAborted(mbfClientRecovery, recoveryGoal);
+                  ROS_INFO_STREAM("MowingBehavior: (MOW) Recovery behavior '" << behavior << "' finished with state "
+                                                                              << recoveryState.toString());
+                  if (recoveryState == actionlib::SimpleClientGoalState::SUCCEEDED) {
+                    break;
+                  }
+                }
+              }
+            }
             ROS_INFO_STREAM("MowingBehavior: (MOW) PAUSED due to MBF Error at " << currentMowingPathIndex);
+            publishMowerEvent("NAVIGATION_ERROR");
             paused = true;
             update_actions();
           }
@@ -609,8 +690,16 @@ uint8_t MowingBehavior::get_state() {
   return mower_msgs::HighLevelStatus::HIGH_LEVEL_STATE_AUTONOMOUS;
 }
 
-int16_t MowingBehavior::get_current_area() {
+int16_t MowingBehavior::get_current_area() const {
   return currentMowingArea;
+}
+
+std::string MowingBehavior::get_current_area_id() const {
+  return currentMowingAreaId;
+}
+
+std::string MowingBehavior::get_current_area_name() const {
+  return currentMowingAreaName;
 }
 
 int16_t MowingBehavior::get_current_path() {
@@ -680,6 +769,7 @@ void MowingBehavior::handle_action(std::string action) {
 void MowingBehavior::checkpoint() {
   rosbag::Bag bag;
   mower_logic::CheckPoint cp;
+  cp.job_id = current_job_id;
   cp.currentMowingPath = currentMowingPath;
   cp.currentMowingArea = currentMowingArea;
   cp.currentMowingPathIndex = currentMowingPathIndex;
@@ -711,9 +801,10 @@ bool MowingBehavior::restore_checkpoint() {
       if (cp) {
         ROS_INFO_STREAM("Restoring checkpoint for plan ("
                         << cp->currentMowingPlanDigest << ")"
-                        << " area: " << cp->currentMowingArea << " path: " << cp->currentMowingPath
-                        << " index: " << cp->currentMowingPathIndex
+                        << " job: " << cp->job_id << " area: " << cp->currentMowingArea
+                        << " path: " << cp->currentMowingPath << " index: " << cp->currentMowingPathIndex
                         << " angle increment sum: " << cp->currentMowingAngleIncrementSum);
+        current_job_id = cp->job_id;
         currentMowingPath = cp->currentMowingPath;
         currentMowingArea = cp->currentMowingArea;
         currentMowingPathIndex = cp->currentMowingPathIndex;

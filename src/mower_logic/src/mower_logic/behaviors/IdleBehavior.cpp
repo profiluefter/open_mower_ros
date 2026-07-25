@@ -15,9 +15,11 @@
 #include "IdleBehavior.h"
 
 #include <mower_logic/PowerConfig.h>
+#include <mower_msgs/Bms.h>
 #include <mower_msgs/Power.h>
 
 #include "PerimeterDocking.h"
+#include "mower_logic/utils.h"
 
 extern void stopMoving();
 extern void stopBlade();
@@ -30,6 +32,7 @@ extern ros::Time rain_resume;
 extern ros::ServiceClient dockingPointClient;
 extern mower_msgs::Status getStatus();
 extern mower_msgs::Power getPower();
+extern mower_msgs::Bms getBms();
 extern mower_logic::MowerLogicConfig getConfig();
 extern void setConfig(mower_logic::MowerLogicConfig);
 extern ll::PowerConfig getPowerConfig();
@@ -68,6 +71,8 @@ Behavior* IdleBehavior::execute() {
   docking_pose_stamped.header.stamp = ros::Time::now();
 
   ros::Rate r(25);
+  bool seen_not_charging = false;
+  bool pose_synced_to_dock = false;
   while (ros::ok()) {
     stopMoving();
     stopBlade();
@@ -83,16 +88,45 @@ Behavior* IdleBehavior::execute() {
     if (rain_delay) {
       ROS_INFO_STREAM_THROTTLE(300, "Rain delay: " << int((rain_resume - ros::Time::now()).toSec() / 60) << " minutes");
     }
-    const bool mower_ready = last_power.v_battery > last_power_config.battery_full_voltage &&
+
+    // Use first valid sensor
+    const auto last_bms = getBms();
+    const float last_battery_v =
+        utils::GetFirstValid({last_power.battery_voltage_adc, last_bms.voltage, last_power.battery_voltage});
+    const float last_charge_v = utils::GetFirstValid({last_power.charge_voltage_adc, last_power.charge_voltage});
+
+    const bool mower_ready = last_battery_v > last_power_config.battery_full_voltage &&
                              last_status.mower_motor_temperature < last_config.motor_cold_temperature &&
                              !last_config.manual_pause_mowing && !rain_delay;
 
+    const bool currently_charging = last_charge_v > 10.0;
+    if (!currently_charging) {
+      seen_not_charging = true;
+    }
+    if (mower_ready && currently_charging && seen_not_charging) {
+      publishMowerEvent("FULLY_CHARGED", json{{"battery_voltage", last_battery_v}});
+      seen_not_charging = false;
+    }
+
+    // Sync the EKF's pose to the dock's pose as soon as we detect we're docked (e.g. right after startup), instead
+    // of waiting until we're actually about to undock. Otherwise the EKF may keep a stale/uninitialized pose while
+    // we sit here idle-docked waiting for automatic_mode / mower_ready / etc.
+    const bool currently_docked = last_charge_v > 5.0;
+    if (currently_docked) {
+      if (!pose_synced_to_dock) {
+        if (!PerimeterUndockingBehavior::configured(config)) {
+          ROS_INFO_STREAM("Currently inside the docking station, we set the robot's pose to the docks pose.");
+          setRobotPose(docking_pose_stamped.pose);
+        }
+        pose_synced_to_dock = true;
+      }
+    } else {
+      pose_synced_to_dock = false;
+    }
+
     if (manual_start_mowing || ((automatic_mode || active_semiautomatic_task) && mower_ready)) {
-      // set the robot's position to the dock if we're actually docked
-      if (last_power.v_charge > 5.0) {
+      if (currently_docked) {
         if (PerimeterUndockingBehavior::configured(config)) return &PerimeterUndockingBehavior::INSTANCE;
-        ROS_INFO_STREAM("Currently inside the docking station, we set the robot's pose to the docks pose.");
-        setRobotPose(docking_pose_stamped.pose);
         return &UndockingBehavior::INSTANCE;
       }
       // Not docked, so just mow
@@ -109,7 +143,7 @@ Behavior* IdleBehavior::execute() {
       return &IdleBehavior::INSTANCE;
     }
 
-    if (last_config.docking_redock && stay_docked && last_power.v_charge < 5.0) {
+    if (last_config.docking_redock && stay_docked && last_charge_v < 5.0) {
       ROS_WARN("We docked but seem to have lost contact with the charger.  Undocking and trying again!");
       return &UndockingBehavior::RETRY_INSTANCE;
     }
